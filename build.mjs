@@ -5,15 +5,30 @@ const API = 'https://api.are.na/v3/channels/';
 const UA = { 'User-Agent': `djc-site/1.0 (+${cfg.site})` };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-async function get(path) {
-  await sleep(150); // stay well inside Are.na's rate limit
+// Anonymous requests are limited to 30 a minute, so go one at a time, a little under that
+// pace. If Are.na still says "slow down" (429), wait as long as it asks and try again.
+const GAP = Number(process.env.ARENA_GAP_MS ?? 2200);
+let last = 0;
+async function get(path, tries = 0) {
+  const wait = last + GAP - Date.now();
+  if (wait > 0) await sleep(wait);
+  last = Date.now();
   const r = await fetch(API + path, { headers: UA });
+  if (r.status === 429 && tries < 6) {
+    const asked = Number(r.headers.get('retry-after')) * 1000 || 0;
+    const reset = Number(r.headers.get('x-ratelimit-reset')) * 1000 - Date.now() || 0;
+    const pause = Math.min(Math.max(asked, reset, 5000) + 1000, 90000);
+    console.log(`Are.na asked us to slow down; waiting ${Math.round(pause / 1000)}s`);
+    await sleep(pause);
+    return get(path, tries + 1);
+  }
   if (!r.ok) throw new Error(`Are.na returned ${r.status} for ${path}`);
   return r.json();
 }
 // Reads every page of a channel, 100 blocks at a time
 async function contents(slug) {
   const all = [];
+  console.log(`Reading ${slug}`);
   for (let page = 1; ; page++) {
     const j = await get(`${encodeURIComponent(slug)}/contents?per=100&page=${page}&sort=position_desc`);
     all.push(...j.data);
@@ -66,12 +81,15 @@ function block(b, first) {
 }
 
 // ---------- Work ----------
-const projectSlugs = new Set(cfg.projects || []);
-if (cfg.work) for (const c of (await contents(cfg.work)).filter(b => b.type === 'Channel')) projectSlugs.add(childSlug(c));
+// A channel listed inside another already carries its title and description,
+// so only channels named directly in the config need a separate lookup
+const projectInfo = new Map((cfg.projects || []).map(s => [s, null]));
+if (cfg.work) for (const c of (await contents(cfg.work)).filter(b => b.type === 'Channel')) projectInfo.set(childSlug(c), c);
 
 const projects = [];
-for (const slug of projectSlugs) {
-  const [ch, items] = await Promise.all([get(slug), contents(slug)]);
+for (const [slug, info] of projectInfo) {
+  const ch = info ?? await get(slug);
+  const items = await contents(slug);
   const title = clean(ch.title), path = `work/${slugify(title)}`;
   const cover = items.find(b => b.image)?.image;
   projects.push({ title, path, lead: firstLine(desc(ch)), cover: cover?.large?.src || cover?.src });
@@ -118,10 +136,11 @@ if (cfg.blog) {
 // ---------- Resources: a tree of channels, one page each ----------
 if (cfg.resources) {
   const seen = new Set(); // channels can be connected in loops
-  async function walk(slug, trail) {
+  async function walk(slug, trail, info) {
     if (seen.has(slug) || trail.length > 4) return;
     seen.add(slug);
-    const [ch, items] = await Promise.all([get(slug), contents(slug)]);
+    const ch = info ?? await get(slug);
+    const items = await contents(slug);
     const isRoot = !trail.length;
     const title = isRoot ? 'Resources' : clean(ch.title);
     const path = isRoot ? 'resources' : `${trail.at(-1).path}/${slugify(title)}`;
@@ -142,7 +161,7 @@ ${entries.length ? `<ul class="list entries">${entries.map(b => {
   return `<li><a href="${esc(url)}">${esc(b.title || b.source?.title || b.attachment?.filename || url)}</a>${desc(b) ? `<p>${esc(desc(b))}</p>` : ''}</li>`;
 }).join('')}</ul>` : ''}
 ${pics.length ? `<div class="thumbs">${pics.map(b => `<figure><img src="${esc(b.image.large?.src || b.image.src)}" alt="${esc(b.image.alt_text || desc(b))}" loading="lazy">${desc(b) ? `<figcaption>${esc(desc(b))}</figcaption>` : ''}</figure>`).join('')}</div>` : ''}` });
-    for (const c of subs) await walk(childSlug(c), crumbs);
+    for (const c of subs) await walk(childSlug(c), crumbs, c);
   }
   await walk(cfg.resources, []);
 }
